@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.2";
+const VERSION = "2026-12-08.3";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -409,7 +409,7 @@ function render(state) {
     '<div class="shrow"><span>Today</span><b>' + (d.gb === null || d.gb === undefined ? "no counter" : one(d.gb) + " GB") + '</b></div>' +
     '<div class="shrow"><span>State</span><b>' + (d.online ? "online" : "offline") + '</b></div>' +
     '<div class="shrow"><span>Seen by the router as</span><b>' + esc(d.reported || d.name) + '</b></div>' +
-    '<div class="shnote">Rename and blocking run from the app menu, not from this page.</div>' +
+    '<div class="shnote">Rename and blocking run from the menu that appears when you close this screen.</div>' +
     '</div>').join("");
 
   return '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
@@ -425,8 +425,10 @@ function render(state) {
     '<div class="tbody">' + rows + '</div>' +
     '<div class="log"><div class="sl">EVENTS</div>' + evs + '</div>' +
     '<div class="sys"><div class="sl">SYSTEM</div>' +
-      '<div class="sysr"><span class="si">' + WARN + '</span><span class="st">Restart router</span>' +
-      '<span class="sd">WHOLE NETWORK · ~2 MIN</span></div></div>' +
+      '<div class="sysn"><span class="si">' + WARN + '</span><div>' +
+        '<div class="st">Restart, block, rename: close this screen to act</div>' +
+        '<div class="sd">A restart drops every device for about two minutes. Each action is confirmed first and written to the log.</div>' +
+      '</div></div></div>' +
     '<div class="foot"><span>' + (state.counters ? "SOURCE: ROUTER BYTE COUNTERS" : "SOURCE: ROUTER DEVICE LIST") + ' · ' + esc(state.age || "now") + '</span>' +
       '<span>RUN ' + esc(state.runAt || "") + '</span></div>' +
     '<div class="scrim" id="scrim"></div>' + sheet +
@@ -531,10 +533,10 @@ html,body{background:#0A0D12;color:#CFD8E3;font-family:-apple-system,"SF Pro Tex
 .lg{display:flex;gap:6px;font-size:7.5px;color:#8FA3B8;padding:2px 0;line-height:1.35}
 .lg .lt{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6px;color:#4C5A6B;width:26px;flex:0 0 auto;padding-top:1px}
 .sys{border-top:.5px solid #1B2430;padding:6px 2px 2px}
-.sysr{display:flex;align-items:center;gap:5px;padding:7px 7px;border:.5px solid rgba(255,107,107,.28);border-radius:5px;background:rgba(255,107,107,.05)}
-.sysr .si{width:11px;height:11px;color:#FF6B6B}
-.sysr .st{font-size:9px;font-weight:600;color:#FF6B6B}
-.sysr .sd{margin-left:auto;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6px;color:#6B7A8C;letter-spacing:.04em}
+.sysn{display:flex;gap:6px;padding:7px 8px;border:.5px solid #1B2430;border-radius:5px;background:#0C1117}
+.sysn .si{width:10px;height:10px;color:#F0A33E;flex:0 0 auto;margin-top:1px}
+.sysn .st{font-size:8.5px;font-weight:600;color:#D6DEE8;line-height:1.3}
+.sysn .sd{font-size:7px;color:#6B7A8C;line-height:1.45;margin-top:2px}
 .foot{display:flex;justify-content:space-between;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5.5px;letter-spacing:.1em;color:#3C4756;padding:7px 2px 2px}
 .scrim{position:fixed;inset:0;background:rgba(4,6,9,.7);opacity:0;pointer-events:none;transition:opacity .18s;z-index:8}
 .scrim.on{opacity:1;pointer-events:auto}
@@ -577,31 +579,15 @@ async function blockedMacs() {
   } catch (e) { return []; }
 }
 
-async function main() {
-  let pw = Keychain.contains(KEY_PW) ? Keychain.get(KEY_PW) : null;
-  if (!pw) {
-    const a = new Alert();
-    a.title = "Connect to your router";
-    a.message = "The admin password from the sticker under the router. It is stored in this iPhone's keychain.";
-    a.addSecureTextField("Password");
-    a.addAction("Connect");
-    a.addCancelAction("Cancel");
-    const i = await a.presentAlert();
-    if (i === -1) return;
-    pw = a.textFieldValue(0);
-    Keychain.set(KEY_PW, pw);
-  }
-  const li = await login(pw);
-  if (!li.ok) {
-    const e = new Alert();
-    e.title = "Could not sign in";
-    e.message = (li.error || "The router refused the login.") + " (" + li.step + ")";
-    e.addAction("OK");
-    await e.presentAlert();
-    return;
-  }
-  logEvent("signin", "Signed in to the router");
+async function say(title, message) {
+  const a = new Alert();
+  a.title = title;
+  a.message = message || "";
+  a.addAction("OK");
+  await a.presentAlert();
+}
 
+async function collect(li) {
   let pr = readJSON(PROBE_FILE, null);
   if (!pr) pr = await probe();
 
@@ -649,10 +635,120 @@ async function main() {
     runAt: pad(now().getHours()) + ":" + pad(now().getMinutes()),
   };
   writeJSON(KEY_STATE, state);
+  return state;
+}
 
-  const wv = new WebView();
-  wv.loadHTML(render(state));
-  await wv.present(true);
+async function pickDevice(title, list) {
+  if (!list.length) { await say("No devices", "The router is not listing any devices right now."); return null; }
+  const a = new Alert();
+  a.title = title;
+  list.forEach((d) => a.addAction(d.name + (d.blocked ? "  (blocked)" : "") + (d.online ? "" : "  (offline)")));
+  a.addCancelAction("Cancel");
+  const i = await a.presentAlert();
+  return i < 0 ? null : list[i];
+}
+
+async function doRestart(pw) {
+  const c = new Alert();
+  c.title = "Restart the router?";
+  c.message = "Every device drops off the network for about two minutes, including this iPhone. Nothing is erased and no setting changes; the router just reboots. A restart cannot be undone once sent.";
+  c.addAction("Restart now");
+  c.addCancelAction("Cancel");
+  if ((await c.presentAlert()) !== 0) return false;
+  const li = await login(pw);
+  if (!li.ok) { await say("Restart not sent", li.error || "The router refused the login."); return false; }
+  const r = await restartRouter(li.token);
+  if (!r.ok) { await say("Restart not sent", r.error || ("The router answered " + r.status + ".")); return false; }
+  logEvent("restart", "Restarted the router · every device dropped");
+  await say("Restart sent", "The router is rebooting. It should be back in about two minutes. Open the app again after that.");
+  return false; // the box is rebooting, so do not re-render now
+}
+
+async function doBlock(pw, state) {
+  const d = await pickDevice("Block or unblock which device?", state.devices || []);
+  if (!d) return false;
+  const target = !d.blocked;
+  const c = new Alert();
+  c.title = (target ? "Block " : "Unblock ") + d.name + "?";
+  c.message = target
+    ? "The router will refuse this device on the Wi-Fi. You can undo it here later. If the router is filtering in whitelist mode the app refuses to write anything, because one rule there would cut off every other device."
+    : "The block is removed and the device can join again.";
+  c.addAction(target ? "Block it" : "Unblock it");
+  c.addCancelAction("Cancel");
+  if ((await c.presentAlert()) !== 0) return false;
+  const li = await login(pw);
+  if (!li.ok) { await say("Nothing changed", li.error || "The router refused the login."); return false; }
+  const r = await setBlocked(d.mac, target, li.token);
+  if (!r.ok) { await say(target ? "Not blocked" : "Not unblocked", r.error || ("The router answered " + r.status + ".")); return false; }
+  logEvent(target ? "blocked" : "unblocked", (target ? "Blocked " : "Unblocked ") + d.name);
+  await say("Done", target ? d.name + " is blocked." : d.name + " can join again.");
+  return true;
+}
+
+async function doRename(state) {
+  const d = await pickDevice("Rename which device?", state.devices || []);
+  if (!d) return false;
+  const a = new Alert();
+  a.title = "Rename " + d.name;
+  a.message = "The name is stored on this iPhone only. The router has no name field, so this is what the app calls it.";
+  a.addTextField("Name", d.name);
+  a.addAction("Save");
+  a.addCancelAction("Cancel");
+  if ((await a.presentAlert()) !== 0) return false;
+  const name = String(a.textFieldValue(0) || "").trim();
+  if (!name) return false;
+  setAlias(d.mac, name);
+  logEvent("renamed", "Renamed " + d.name + " to " + name);
+  return true;
+}
+
+async function actions(pw, state) {
+  const a = new Alert();
+  a.title = "Router";
+  a.message = "Close the dashboard and pick an action, or close this to finish.";
+  a.addAction("Restart the router");
+  a.addAction("Block or unblock a device");
+  a.addAction("Rename a device");
+  a.addCancelAction("Done");
+  const i = await a.presentAlert();
+  if (i === 0) return await doRestart(pw);
+  if (i === 1) return await doBlock(pw, state);
+  if (i === 2) return await doRename(state);
+  return false;
+}
+
+async function main() {
+  let pw = Keychain.contains(KEY_PW) ? Keychain.get(KEY_PW) : null;
+  if (!pw) {
+    const a = new Alert();
+    a.title = "Connect to your router";
+    a.message = "The admin password from the sticker under the router. It is stored in this iPhone's keychain.";
+    a.addSecureTextField("Password");
+    a.addAction("Connect");
+    a.addCancelAction("Cancel");
+    const i = await a.presentAlert();
+    if (i === -1) return;
+    pw = a.textFieldValue(0);
+    Keychain.set(KEY_PW, pw);
+  }
+  for (let round = 0; round < 4; round++) {
+    const li = await login(pw);
+    if (!li.ok) {
+      const e = new Alert();
+      e.title = "Could not sign in";
+      e.message = (li.error || "The router refused the login.") + " (" + li.step + ")";
+      e.addAction("OK");
+      await e.presentAlert();
+      return;
+    }
+    logEvent("signin", "Signed in to the router");
+    const state = await collect(li);
+    const wv = new WebView();
+    wv.loadHTML(render(state));
+    await wv.present(true);
+    const acted = await actions(pw, state);
+    if (!acted) return;
+  }
 }
 
 // node exports for local testing
