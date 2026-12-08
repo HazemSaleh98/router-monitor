@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.4";
+const VERSION = "2026-12-08.5";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -439,6 +439,17 @@ function render(state) {
         '<div class="lg"><span class="lt">' + clock(e.t) + '</span><span>' + esc(e.text) + '</span></div>').join("")
        || '<div class="lg"><span class="lt">—</span><span>Nothing yet. The app records what it does and sees.</span></div>');
 
+  const empty = list.length ? "" :
+    '<div class="notice"><div class="t">The router answered, but it gave no device list</div>' +
+    '<div class="b">The sign-in worked. The page the app reads for connected devices came back without a row it recognises, ' +
+    'so this is the app not knowing where to look, not an empty network. ' +
+    (state.probe ? 'The probe reached ' + state.probe.pages + ' page' + (state.probe.pages === 1 ? '' : 's') +
+      ' and byte counters were ' + (state.probe.counters ? 'found' : 'not found') + '.' : '') +
+    '</div>' +
+    (state.probe && state.probe.sample && state.probe.sample.length
+      ? '<div class="pd">' + state.probe.sample.map((x) => esc(x)).join("<br>") + '</div>' : '') +
+    '</div>';
+
   const sheet = list.map((d, i) =>
     '<div class="sheet" id="sh' + i + '"><div class="grab"></div>' +
     '<div class="shh"><div class="ti">' + icon(d.kind) + '</div><div>' +
@@ -456,7 +467,7 @@ function render(state) {
     '<div class="hd"><div class="l"><div class="ic">' + ROUTER + '</div><div>' +
       '<h1>Home Gateway</h1><div class="s">' + esc(state.model || "DN8245V") + ' · ' + esc(state.hostLabel || "192.168.1.1") + '</div></div></div>' +
       '<div class="r"><b>SESSION</b>' + (state.ok ? "LINK UP" : "NO LINK") + '</div></div>' +
-    kpi + honesty + chart +
+    kpi + honesty + empty + chart +
     '<div class="thead"><span style="width:15px"></span><span style="flex:1">DEVICE</span>' +
       '<span style="width:33px"></span><span style="width:46px;text-align:right">' + (perDevice ? "DOWN" : "") + '</span>' +
       '<span style="width:38px;text-align:right">' + (perDevice ? "UP" : "") + '</span><span style="width:15px"></span></div>' +
@@ -481,7 +492,12 @@ const PAGE_JS = "var s=document.getElementById('scrim');" +
 
 function spark(series) {
   const w = 1095, h = 150, mx = Math.max.apply(null, series.concat([1]));
-  const pts = series.map((v, i) => (i * w / (series.length - 1)).toFixed(1) + "," + (h - (v / mx) * (h - 10) - 5).toFixed(1)).join(" ");
+  const mn = Math.min.apply(null, series);
+  const flat = mx === mn; // identical samples would otherwise draw a solid block
+  const pts = series.map((v, i) => {
+    const y = flat ? h / 2 : h - (v / mx) * (h - 10) - 5;
+    return (i * w / (series.length - 1)).toFixed(1) + "," + y.toFixed(1);
+  }).join(" ");
   return '<svg viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" height="52">' +
     '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">' +
     '<stop offset="0" stop-color="#3FD68F" stop-opacity=".26"/><stop offset="1" stop-color="#3FD68F" stop-opacity="0"/></linearGradient></defs>' +
@@ -566,6 +582,7 @@ html,body{background:#0A0D12;color:#CFD8E3;font-family:-apple-system,"SF Pro Tex
 .notice{background:rgba(240,163,62,.07);border:.5px solid rgba(240,163,62,.24);border-radius:8px;padding:8px 8px;margin:8px 0 0}
 .notice .t{font-size:9px;font-weight:600;color:#F0A33E;line-height:1.3}
 .notice .b{font-size:7px;color:#9AA1AC;line-height:1.5;margin-top:3px}
+.notice .pd{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6px;color:#5E646E;line-height:1.7;margin-top:5px;word-break:break-all}
 .log{border-top:.5px solid #1B2430;padding:6px 2px 2px;margin-top:10px}
 .log .sl,.sys .sl{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5.5px;letter-spacing:.16em;color:#4C5A6B;margin-bottom:4px}
 .lg{display:flex;gap:6px;font-size:7.5px;color:#8FA3B8;padding:2px 0;line-height:1.35}
@@ -678,6 +695,11 @@ async function collect(li) {
 
   const state = {
     ok: true,
+    probe: {
+      pages: pr.pages.filter((p) => p.length > 0).length,
+      counters: !!pr.counters,
+      sample: pr.pages.filter((p) => p.length > 0).slice(0, 4).map((p) => p.path + "  " + p.length + " chars"),
+    },
     counters: devices.some((d) => d.gb !== null),
     devices: devices,
     wlan: wlan,
@@ -766,11 +788,18 @@ async function actions(pw, state) {
   a.addAction("Restart the router");
   a.addAction("Block or unblock a device");
   a.addAction("Rename a device");
+  a.addAction("Copy the probe report");
   a.addCancelAction("Done");
   const i = await a.presentAlert();
   if (i === 0) return await doRestart(pw);
   if (i === 1) return await doBlock(pw, state);
   if (i === 2) return await doRename(state);
+  if (i === 3) {
+    const pr = readJSON(PROBE_FILE, null) || { note: "no probe report yet" };
+    Pasteboard.copy(JSON.stringify(pr, null, 1));
+    await say("Probe report copied", "It lists every page this router answered and where it keeps byte counters. Paste it wherever you like.");
+    return false;
+  }
   return false;
 }
 
