@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.7";
+const VERSION = "2026-12-08.8";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -221,6 +221,42 @@ function parseDevices(html) {
   const seen = {};
   return out.filter((d) => (seen[d.mac] ? false : (seen[d.mac] = true)));
 }
+// Some Huawei pages build the table with script, or keep the rows in a JSON
+// blob, or use a field order the table reader does not recognise. Every one of
+// those still carries the MAC somewhere in the response, so this pass anchors on
+// the MAC itself and reads the surrounding text for an address and a name.
+function macScan(html) {
+  const text = String(html || "");
+  const out = [];
+  const seen = {};
+  const re = /([0-9a-f]{2}[:-]){5}[0-9a-f]{2}/gi;
+  let m;
+  while ((m = re.exec(text))) {
+    const mac = m[0].toLowerCase().replace(/-/g, ":");
+    if (seen[mac]) continue;
+    seen[mac] = true;
+    const win = text.slice(Math.max(0, m.index - 500), m.index + 500);
+    const plain = win.replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+    const low = plain.toLowerCase();
+    const at = low.indexOf(mac);
+    const before = at > 0 ? plain.slice(0, at) : plain;
+    const ipm = plain.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+    let name = "Device";
+    const toks = before.split(/[\s"',;:{}\[\]()<>|=]+/).filter(Boolean).reverse();
+    for (const t of toks) {
+      if (/^\d+$/.test(t)) continue;
+      if (/^(\d{1,3}\.){3}\d{1,3}$/.test(t)) continue;
+      if (/^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(t)) continue;
+      if (t.length < 3 || t.length > 40) continue;
+      if (/^(mac|macaddress|address|ip|ipaddress|hostname|name|type|port|status|online|offline|interface|ssid|true|false|null|undefined|device|info|value)$/i.test(t)) continue;
+      name = t;
+      break;
+    }
+    out.push({ name: name, ip: ipm ? ipm[1] : "", mac: mac, online: !/(offline|inactive|disconnect)/i.test(plain) });
+  }
+  return out;
+}
+
 function parseWlan(html) {
   const out = [];
   const rows = String(html || "").split(/<tr[^>]*>/i);
@@ -630,7 +666,7 @@ async function blockedMacs() {
     const macs = [];
     const re = /([0-9a-f]{2}[:-]){5}[0-9a-f]{2}/gi;
     let m;
-    while ((m = re.exec(page.body || ""))) macs.push(m[0].toLowerCase());
+    while ((m = re.exec(page.body || ""))) macs.push(m[0].toLowerCase().replace(/-/g, ":"));
     return macs;
   } catch (e) { return []; }
 }
@@ -809,6 +845,80 @@ async function doRename(state) {
   return true;
 }
 
+function stripHeavy(html) {
+  // Style blocks go: they are the bulk of a Huawei page and carry no data.
+  // Script blocks stay but are cut short, because on some firmware the device
+  // list is built from a data blob inside a script and that is the evidence.
+  return String(html || "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "\n<!-- style block removed -->\n")
+    .replace(/<script([^>]*)>([\s\S]*?)<\/script>/gi, function (all, attrs, body) {
+      const cut = body.length > 6000 ? body.slice(0, 6000) + "\n/* script truncated at 6000 characters */" : body;
+      return "<script" + attrs + ">" + cut + "</script>";
+    });
+}
+
+async function sendDiagnostics(pw) {
+  const lines = [];
+  lines.push("Router Monitor diagnostics");
+  lines.push("version: " + VERSION);
+  lines.push("generated: " + now().toISOString());
+  lines.push("router: " + HOST);
+  lines.push("");
+  lines.push("WHAT WAS STRIPPED");
+  lines.push("style blocks were removed, and each script block was cut to 6,000 characters, because a device list is");
+  lines.push("sometimes built from data inside a script and that is worth keeping. Each page is also cut at 60,000 characters.");
+  lines.push("Table markup, form fields, input names and attributes are kept exactly as the router sent them.");
+  lines.push("");
+  const pr = readJSON(PROBE_FILE, null);
+  lines.push("SAVED PROBE REPORT");
+  lines.push(pr ? JSON.stringify(pr, null, 1) : "none saved yet");
+  lines.push("");
+  lines.push("LIVE FETCH AT DIAGNOSTIC TIME");
+  const li = await login(pw);
+  if (!li.ok) {
+    lines.push("login failed: " + (li.error || "no error given") + " (" + li.step + ")");
+  } else {
+    const frames = [];
+    let budget = 300000;
+    const doPage = async (path) => {
+      const r = await request(path);
+      const raw = r.body || "";
+      const devs = parseDevices(raw);
+      const wl = parseWlan(raw);
+      const frm = (raw.match(/<iframe[^>]+src=["']([^"']+)["']/i) || [])[1];
+      if (frm) frames.push(frm);
+      lines.push("=== " + path);
+      lines.push("status " + r.status + " - raw length " + raw.length + " - devices parsed " + devs.length +
+        " - wifi rows parsed " + wl.length + (frm ? " - iframe " + frm : ""));
+      if (devs.length) lines.push("devices: " + devs.map((d) => d.name + " " + d.ip + " " + d.mac).join(" | "));
+      if (raw.length) {
+        let chunk = stripHeavy(raw);
+        if (chunk.length > 60000) chunk = chunk.slice(0, 60000) + "\n<!-- truncated at 60000 characters -->";
+        if (chunk.length <= budget) { lines.push(chunk); budget -= chunk.length; }
+        else lines.push("<!-- omitted to keep the file small: size budget reached -->");
+      }
+      lines.push("");
+    };
+    for (const path of CANDIDATES) await doPage(path);
+    const extra = [];
+    for (const f of frames) {
+      const p = f.indexOf("http") === 0 ? f : (f.charAt(0) === "/" ? f : "/" + f);
+      if (extra.indexOf(p) < 0 && CANDIDATES.indexOf(p) < 0) extra.push(p);
+    }
+    for (const p of extra) await doPage(p);
+  }
+  const text = lines.join("\n");
+  const fm = store();
+  const d = fm ? dir() : null;
+  if (!fm || !d) { await say("Cannot write the file", "Storage is unavailable on this iPhone, so the report cannot be written."); return false; }
+  const p = fm.joinPath(d, "router-diagnostics.txt");
+  fm.writeString(p, text);
+  const sh = new ShareSheet();
+  sh.files = [p];
+  await sh.present();
+  return false;
+}
+
 async function actions(pw, state) {
   const a = new Alert();
   a.title = "Router";
@@ -816,13 +926,15 @@ async function actions(pw, state) {
   a.addAction("Restart the router");
   a.addAction("Block or unblock a device");
   a.addAction("Rename a device");
+  a.addAction("Send diagnostics");
   a.addAction("Copy the probe report");
   a.addCancelAction("Done");
   const i = await a.presentAlert();
   if (i === 0) return await doRestart(pw);
   if (i === 1) return await doBlock(pw, state);
   if (i === 2) return await doRename(state);
-  if (i === 3) {
+  if (i === 3) return await sendDiagnostics(pw);
+  if (i === 4) {
     const pr = readJSON(PROBE_FILE, null) || { note: "no probe report yet" };
     Pasteboard.copy(JSON.stringify(pr, null, 1));
     await say("Probe report copied", "It lists every page this router answered and where it keeps byte counters. Paste it wherever you like.");
