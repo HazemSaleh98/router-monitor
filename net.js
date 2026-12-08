@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.9";
+const VERSION = "2026-12-08.10";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -310,12 +310,57 @@ async function findCgi(names) {
   }
   return null;
 }
-async function restartRouter(token) {
-  const cgi = await findCgi(["reboot", "restart", "reset"]);
-  if (!cgi) return { ok: false, error: "This router exposes no restart endpoint we could find." };
-  const r = await request("/" + cgi.replace(/^\/+/, ""), { method: "POST", token: token, body: "x.X_HW_Token=" + encodeURIComponent(token) });
-  return { ok: !r.error && r.status < 400, status: r.status, error: r.error };
+function visibleText(html) {
+  return String(html || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
+
+// A 200 is not success. This reads what came back and says plainly what is wrong.
+function replyProblem(resp) {
+  const status = resp.status || 0;
+  const raw = resp.body || "";
+  const text = visibleText(raw).toLowerCase();
+  if (resp.error) return "the request failed: " + resp.error;
+  if (status >= 400) return "the router answered " + status;
+  if (/login\.cgi|getrandcount/.test(raw.toLowerCase()) || /password/.test(text)) {
+    return "the router answered with its sign-in page, so the session had expired";
+  }
+  const words = ["error", "failed", "failure", "invalid", "denied", "not allowed", "unsuccessful", "wrong"];
+  for (const w of words) if (text.indexOf(w) >= 0) return 'the router\'s reply says "' + w + '"';
+  return null;
+}
+
+async function restartRouter(token) {
+  const pr = readJSON(PROBE_FILE, null) || (await probe());
+  const page = (pr.pages || []).find((p) => /reboot|restart|reset/i.test(p.path) && p.length > 0);
+  if (!page) return { ok: false, error: "This router never showed the app a restart page, so nothing was sent." };
+  const html = (await request(page.path)).body || "";
+  const form = parseFilterForm(html);
+  const names = Object.keys(form.fields || {});
+  if (!form.action || !names.length) {
+    return { ok: false, error: "The restart page has no form the app recognises, so nothing was sent." };
+  }
+  const body = [];
+  let hasToken = false;
+  for (const k of names) {
+    if (form.fields[k].type === "submit" || form.fields[k].type === "button") continue;
+    const isToken = /^x\.X_HW_Token$/i.test(k);
+    if (isToken) hasToken = true;
+    body.push(encodeURIComponent(k) + "=" + encodeURIComponent(isToken ? token : form.fields[k].value));
+  }
+  if (!hasToken) body.push("x.X_HW_Token=" + encodeURIComponent(token));
+  const target = "/" + String(form.action || page.path).replace(/^\/+/, "").replace(/^html\/.*\//, "");
+  const r = await request(target, { method: "POST", token: token, body: body.join("&") });
+  const problem = replyProblem(r);
+  if (problem) return { ok: false, error: problem, status: r.status };
+  return { ok: true, status: r.status, fields: names.length };
+}
+
 function parseFilterForm(html) {
   const h = String(html || "");
   const form = (h.match(/<form[^>]*action=["']?([^"'\s>]+)/i) || [])[1] || null;
@@ -375,17 +420,21 @@ async function setBlocked(mac, blocked, token) {
   const enableField = Object.keys(st.fields).find((k) => /enable|status|switch|block/i.test(k) && st.fields[k].type !== "submit");
   if (!macField) return { ok: false, error: "The filter page has no MAC field the app recognises." };
   const body = [];
+  let hasToken = false;
   for (const k of Object.keys(st.fields)) {
     if (st.fields[k].type === "submit" || st.fields[k].type === "button") continue;
     let v = st.fields[k].value;
+    if (/^x\.X_HW_Token$/i.test(k)) { hasToken = true; v = token; }
     if (k === macField) v = mac;
     if (enableField && k === enableField) v = blocked ? "1" : "0";
     body.push(encodeURIComponent(k) + "=" + encodeURIComponent(v));
   }
-  body.push("x.X_HW_Token=" + encodeURIComponent(token));
+  if (!hasToken) body.push("x.X_HW_Token=" + encodeURIComponent(token));
   const target = "/" + String(st.action || st.cgi).replace(/^\/+/, "").replace(/^html\/.*\//, "");
   const r = await request(target, { method: "POST", token: token, body: body.join("&") });
-  return { ok: !r.error && r.status < 400, status: r.status, error: r.error, mode: st.mode };
+  const problem = replyProblem(r);
+  if (problem) return { ok: false, status: r.status, error: problem, mode: st.mode };
+  return { ok: true, status: r.status, mode: st.mode };
 }
 
 // ---- events: what the app actually did and saw ------------------------------
@@ -802,8 +851,8 @@ async function doRestart(pw) {
   if (!li.ok) { await say("Restart not sent", li.error || "The router refused the login."); return false; }
   const r = await restartRouter(li.token);
   if (!r.ok) { await say("Restart not sent", r.error || ("The router answered " + r.status + ".")); return false; }
-  logEvent("restart", "Restarted the router · every device dropped");
-  await say("Restart sent", "The router is rebooting. It should be back in about two minutes. Open the app again after that.");
+  logEvent("restart", "Asked the router to restart · every device drops");
+  await say("The router accepted the restart request", "The app cannot see the box restart from here. What proves it: the router's lights, and this iPhone's Wi-Fi dropping and coming back in about two minutes. If nothing drops, the request did not take and the app will say so next time.");
   return false; // the box is rebooting, so do not re-render now
 }
 
@@ -824,7 +873,9 @@ async function doBlock(pw, state) {
   const r = await setBlocked(d.mac, target, li.token);
   if (!r.ok) { await say(target ? "Not blocked" : "Not unblocked", r.error || ("The router answered " + r.status + ".")); return false; }
   logEvent(target ? "blocked" : "unblocked", (target ? "Blocked " : "Unblocked ") + d.name);
-  await say("Done", target ? d.name + " is blocked." : d.name + " can join again.");
+  await say("The router accepted the change", (target
+    ? d.name + " should lose its connection now. What proves it: the device dropping off, and it showing offline here on the next run."
+    : d.name + " should be able to join again. What proves it: the device reconnecting, and it showing online here on the next run."));
   return true;
 }
 
