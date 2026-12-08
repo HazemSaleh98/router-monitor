@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.3";
+const VERSION = "2026-12-08.4";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -49,25 +49,50 @@ const fmtGB = (bytes) => {
   return g.toFixed(2);
 };
 
-// ---- storage --------------------------------------------------------------
+// ---- storage: the app's own sandbox, never iCloud -------------------------
+// FileManager.iCloud() raises "iCloud is not supported" on a phone that is not
+// signed into iCloud Drive, and its methods raise the same way. Everything the
+// app saves lives in the app sandbox instead, which always exists, and every
+// storage call is wrapped so a failure can never stop the screen from drawing.
+let storageOK = true;
 function store() {
-  try { return FileManager.iCloud(); } catch (e) { return FileManager.local(); }
+  try { return FileManager.local(); } catch (e) { storageOK = false; return null; }
 }
 function dir() {
   const fm = store();
-  const d = fm.joinPath(fm.documentsDirectory(), "net-monitor");
-  if (!fm.fileExists(d)) fm.createDirectory(d, true);
-  return d;
+  if (!fm) return null;
+  try {
+    const d = fm.joinPath(fm.documentsDirectory(), "net-monitor");
+    if (!fm.fileExists(d)) fm.createDirectory(d, true);
+    return d;
+  } catch (e) { storageOK = false; return null; }
 }
 function readJSON(name, fallback) {
-  const fm = store();
-  const p = fm.joinPath(dir(), name);
-  if (!fm.fileExists(p)) return fallback;
-  try { return JSON.parse(fm.readString(p)); } catch (e) { return fallback; }
+  try {
+    const fm = store();
+    const d = fm ? dir() : null;
+    if (!fm || !d) return fallback;
+    const p = fm.joinPath(d, name);
+    if (!fm.fileExists(p)) return fallback;
+    const text = fm.readString(p);
+    if (!text) return fallback;
+    return JSON.parse(text);
+  } catch (e) { storageOK = false; return fallback; }
 }
 function writeJSON(name, obj) {
-  const fm = store();
-  fm.writeString(fm.joinPath(dir(), name), JSON.stringify(obj));
+  try {
+    const fm = store();
+    const d = fm ? dir() : null;
+    if (!fm || !d) return false;
+    fm.writeString(fm.joinPath(d, name), JSON.stringify(obj));
+    return true;
+  } catch (e) { storageOK = false; return false; }
+}
+function getPw() {
+  try { return Keychain.contains(KEY_PW) ? Keychain.get(KEY_PW) : null; } catch (e) { return null; }
+}
+function setPw(v) {
+  try { Keychain.set(KEY_PW, v); return true; } catch (e) { return false; }
 }
 
 // ---- HTTP with a cookie jar and no certificate check ----------------------
@@ -358,6 +383,8 @@ function render(state) {
   const list = state.devices || [];
   const max = Math.max.apply(null, list.map((d) => d.gb || 0).concat([0.001]));
   const blocked = list.filter((d) => d.blocked).length;
+  const perDevice = list.some((d) => d.gb !== null && d.gb !== undefined);
+  const wifi = !!(state.wlan && state.wlan.length);
 
   const rows = list.map((d, i) => {
     const has = d.gb !== null && d.gb !== undefined;
@@ -374,32 +401,43 @@ function render(state) {
       '<div class="act">' + CHEV + '</div></div>';
   }).join("");
 
-  const kpi = state.counters
+  const kpi = perDevice
     ? '<div class="kpi">' +
         '<div><div class="k">DOWN</div><div class="v">' + one(state.downGB) + '<small>GB</small></div></div>' +
         '<div><div class="k">UP</div><div class="v">' + one(state.upGB) + '<small>GB</small></div></div>' +
         '<div><div class="k">DEVICES</div><div class="v">' + list.length + '</div></div>' +
         '<div><div class="k">BLOCKED</div><div class="v' + (blocked ? " warn" : "") + '">' + blocked + '</div></div>' +
       '</div>'
-    : '<div class="kpi">' +
-        '<div><div class="k">DEVICES</div><div class="v">' + list.length + '</div></div>' +
-        '<div><div class="k">ONLINE</div><div class="v">' + list.filter((d) => d.online).length + '</div></div>' +
-        '<div><div class="k">BLOCKED</div><div class="v' + (blocked ? " warn" : "") + '">' + blocked + '</div></div>' +
-        '<div><div class="k">WIFI</div><div class="v">' + ((state.wlan || []).length ? (state.wlan || []).length : "&mdash;") + '</div></div>' +
-      '</div>';
+    : (wifi
+      ? '<div class="kpi">' +
+          '<div><div class="k">WIFI DOWN</div><div class="v">' + one(state.downGB) + '<small>GB</small></div></div>' +
+          '<div><div class="k">WIFI UP</div><div class="v">' + one(state.upGB) + '<small>GB</small></div></div>' +
+          '<div><div class="k">DEVICES</div><div class="v">' + list.length + '</div></div>' +
+          '<div><div class="k">BLOCKED</div><div class="v' + (blocked ? " warn" : "") + '">' + blocked + '</div></div>' +
+        '</div>'
+      : '<div class="kpi">' +
+          '<div><div class="k">DEVICES</div><div class="v">' + list.length + '</div></div>' +
+          '<div><div class="k">ONLINE</div><div class="v">' + list.filter((d) => d.online).length + '</div></div>' +
+          '<div><div class="k">BLOCKED</div><div class="v' + (blocked ? " warn" : "") + '">' + blocked + '</div></div>' +
+          '<div><div class="k">WIFI</div><div class="v">&mdash;</div></div>' +
+        '</div>');
 
-  const chart = (state.counters && state.series && state.series.length >= 3)
-    ? '<div class="chart"><div class="ch"><span>TODAY · SAMPLES</span><span>' + esc(state.seriesNote || "") + '</span></div>' + spark(state.series) + '</div>'
+  const chart = (state.series && state.series.length >= 3)
+    ? '<div class="chart"><div class="ch"><span>WIFI TOTAL · SAMPLES</span><span>' + esc(state.seriesNote || "") + '</span></div>' + spark(state.series) + '</div>'
     : '';
 
-  const honesty = state.counters ? "" :
+  const honesty = perDevice ? "" :
     '<div class="notice"><div class="t">Your router does not report usage per device</div>' +
-    '<div class="b">It reports which devices are connected and how much each Wi-Fi network has carried. ' +
-    'Everything here comes from the router. Nothing is estimated.</div></div>';
+    '<div class="b">' + (wifi
+      ? 'The totals above are what this router says its Wi-Fi networks carried, all devices together. It reports which devices are connected, not what each one used. Nothing here is estimated.'
+      : 'It reports which devices are connected, and on this box nothing about how much any of them carried. Nothing here is estimated.') +
+    '</div></div>';
 
-  const evs = (state.events || []).slice(0, 4).map((e) =>
-    '<div class="lg"><span class="lt">' + clock(e.t) + '</span><span>' + esc(e.text) + '</span></div>').join("")
-    || '<div class="lg"><span class="lt">—</span><span>Nothing yet. The app records what it does and sees.</span></div>';
+  const evs = state.storage === false
+    ? '<div class="lg"><span class="lt">—</span><span>History is unavailable on this iPhone, so nothing is being recorded. The reading above is live.</span></div>'
+    : ((state.events || []).slice(0, 4).map((e) =>
+        '<div class="lg"><span class="lt">' + clock(e.t) + '</span><span>' + esc(e.text) + '</span></div>').join("")
+       || '<div class="lg"><span class="lt">—</span><span>Nothing yet. The app records what it does and sees.</span></div>');
 
   const sheet = list.map((d, i) =>
     '<div class="sheet" id="sh' + i + '"><div class="grab"></div>' +
@@ -420,8 +458,8 @@ function render(state) {
       '<div class="r"><b>SESSION</b>' + (state.ok ? "LINK UP" : "NO LINK") + '</div></div>' +
     kpi + honesty + chart +
     '<div class="thead"><span style="width:15px"></span><span style="flex:1">DEVICE</span>' +
-      '<span style="width:33px"></span><span style="width:46px;text-align:right">' + (state.counters ? "DOWN" : "") + '</span>' +
-      '<span style="width:38px;text-align:right">' + (state.counters ? "UP" : "") + '</span><span style="width:15px"></span></div>' +
+      '<span style="width:33px"></span><span style="width:46px;text-align:right">' + (perDevice ? "DOWN" : "") + '</span>' +
+      '<span style="width:38px;text-align:right">' + (perDevice ? "UP" : "") + '</span><span style="width:15px"></span></div>' +
     '<div class="tbody">' + rows + '</div>' +
     '<div class="log"><div class="sl">EVENTS</div>' + evs + '</div>' +
     '<div class="sys"><div class="sl">SYSTEM</div>' +
@@ -429,7 +467,7 @@ function render(state) {
         '<div class="st">Restart, block, rename: close this screen to act</div>' +
         '<div class="sd">A restart drops every device for about two minutes. Each action is confirmed first and written to the log.</div>' +
       '</div></div></div>' +
-    '<div class="foot"><span>' + (state.counters ? "SOURCE: ROUTER BYTE COUNTERS" : "SOURCE: ROUTER DEVICE LIST") + ' · ' + esc(state.age || "now") + '</span>' +
+    '<div class="foot"><span>' + (perDevice ? "SOURCE: ROUTER BYTE COUNTERS" : (wifi ? "SOURCE: ROUTER WIFI COUNTERS + DEVICE LIST" : "SOURCE: ROUTER DEVICE LIST")) + ' · ' + esc(state.age || "now") + '</span>' +
       '<span>RUN ' + esc(state.runAt || "") + '</span></div>' +
     '<div class="scrim" id="scrim"></div>' + sheet +
   '</div><script>' + PAGE_JS + '</script></body></html>';
@@ -621,17 +659,36 @@ async function collect(li) {
     gb: null, up: null,
   }));
 
+  // totals and samples come from the box's own per-network counters
+  let rx = 0, tx = 0;
+  for (const w of wlan) { rx += (w.rx || 0); tx += (w.tx || 0); }
+  const total = rx + tx;
+  const hist = readJSON(HISTORY_FILE, { last: {}, days: {} });
+  const prevTotal = hist.wlanLast;
+  const deltas = hist.wlanSeries || [];
+  if (typeof prevTotal === "number" && total >= prevTotal) {
+    deltas.push(total - prevTotal);
+    while (deltas.length > 60) deltas.shift();
+  } else if (typeof prevTotal === "number" && total < prevTotal) {
+    logEvent("reset", "Counter reset detected · the router restarted");
+  }
+  hist.wlanLast = total;
+  hist.wlanSeries = deltas;
+  writeJSON(HISTORY_FILE, hist);
+
   const state = {
     ok: true,
-    counters: !!pr.counters,
+    counters: devices.some((d) => d.gb !== null),
     devices: devices,
     wlan: wlan,
-    downGB: 0, upGB: 0,
-    series: null,
+    downGB: gb(rx), upGB: gb(tx),
+    series: deltas.length >= 3 ? deltas : null,
+    seriesNote: deltas.length >= 3 ? "each bar is one run" : "",
     events: recentEvents(4),
     model: "DN8245V-56",
     hostLabel: HOST.replace(/^https:\/\//, ""),
     age: "just now",
+    storage: storageOK,
     runAt: pad(now().getHours()) + ":" + pad(now().getMinutes()),
   };
   writeJSON(KEY_STATE, state);
@@ -718,7 +775,7 @@ async function actions(pw, state) {
 }
 
 async function main() {
-  let pw = Keychain.contains(KEY_PW) ? Keychain.get(KEY_PW) : null;
+  let pw = getPw();
   if (!pw) {
     const a = new Alert();
     a.title = "Connect to your router";
@@ -729,7 +786,7 @@ async function main() {
     const i = await a.presentAlert();
     if (i === -1) return;
     pw = a.textFieldValue(0);
-    Keychain.set(KEY_PW, pw);
+    setPw(pw);
   }
   for (let round = 0; round < 4; round++) {
     const li = await login(pw);
