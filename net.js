@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.8";
+const VERSION = "2026-12-08.9";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -913,10 +913,21 @@ async function sendDiagnostics(pw) {
   if (!fm || !d) { await say("Cannot write the file", "Storage is unavailable on this iPhone, so the report cannot be written."); return false; }
   const p = fm.joinPath(d, "router-diagnostics.txt");
   fm.writeString(p, text);
-  const sh = new ShareSheet();
-  sh.files = [p];
-  await sh.present();
-  return false;
+  // ShareSheet is a static presenter in Scriptable: ShareSheet.present(items).
+  try {
+    await ShareSheet.present([p]);
+    return false;
+  } catch (e) {
+    // Never lose the run over the share sheet: put the report on the clipboard.
+    const cap = 40000;
+    const clip = text.length > cap
+      ? text.slice(0, cap) + "\n\n<!-- cut at " + cap + " characters to fit a chat message; the full file is at " + p + " -->"
+      : text;
+    Pasteboard.copy(clip);
+    await say("Report copied", "The share sheet would not open, so the report is on the clipboard. Paste it into the chat. It is " +
+      clip.length + " characters" + (text.length > cap ? " (the first " + cap + " of " + text.length + ")." : "."));
+    return false;
+  }
 }
 
 async function actions(pw, state) {
@@ -949,7 +960,7 @@ async function main() {
     const a = new Alert();
     a.title = "Connect to your router";
     a.message = "The admin password from the sticker under the router. It is stored in this iPhone's keychain.";
-    a.addSecureTextField("Password");
+    a.addSecureTextField("Password", "");
     a.addAction("Connect");
     a.addCancelAction("Cancel");
     const i = await a.presentAlert();
