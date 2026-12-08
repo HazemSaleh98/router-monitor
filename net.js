@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.6";
+const VERSION = "2026-12-08.7";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -647,12 +647,39 @@ async function collect(li) {
   let pr = readJSON(PROBE_FILE, null);
   if (!pr) pr = await probe();
 
-  const devPage = pr.pages.find((p) => /deviceinfo|lanhost|hostinfo|dhcp/.test(p.path) && p.length > 0);
-  const wlanPage = pr.pages.find((p) => /wlaninfo|statistic/.test(p.path) && p.length > 0);
-  const devHtml = devPage ? (await request(devPage.path)).body : "";
-  const wlanHtml = wlanPage ? (await request(wlanPage.path)).body : "";
-  const found = parseDevices(devHtml);
-  const wlan = parseWlan(wlanHtml);
+  // Try every page that could hold the device table and use the first that
+  // actually yields rows, following one level of iframe if the page is a shell.
+  function frameSrc(html) {
+    const m = String(html || "").match(/<iframe[^>]+src=["']([^"']+)["']/i);
+    return m ? m[1] : null;
+  }
+  const devPaths = pr.pages.filter((p) => /deviceinfo|lanhost|hostinfo|dhcp|sta\.asp|wlansta/i.test(p.path) && p.length > 0).map((p) => p.path);
+  let found = [];
+  let devHtml = "";
+  for (const path of devPaths) {
+    const r = await request(path);
+    let body = r.body || "";
+    let rows = parseDevices(body);
+    if (!rows.length) {
+      const src = frameSrc(body);
+      if (src) {
+        const inner = await request(src.indexOf("http") === 0 ? src : HOST + (src.charAt(0) === "/" ? "" : "/") + src);
+        if ((inner.body || "").length > (body || "").length) { body = inner.body; rows = parseDevices(body); }
+      }
+    }
+    if (!devHtml) devHtml = body;
+    if (rows.length) { found = rows; devHtml = body; break; }
+  }
+  const wlanPaths = pr.pages.filter((p) => /wlaninfo|statistic|traffic|wanstat/i.test(p.path) && p.length > 0).map((p) => p.path);
+  let wlan = [];
+  let wlanHtml = "";
+  for (const path of wlanPaths) {
+    const r = await request(path);
+    const body = r.body || "";
+    if (!wlanHtml) wlanHtml = body;
+    const rows = parseWlan(body);
+    if (rows.length) { wlan = rows; wlanHtml = body; break; }
+  }
   const blockedList = await blockedMacs();
 
   const h = readJSON(HISTORY_FILE, {});
