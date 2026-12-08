@@ -53,10 +53,11 @@ button.ghost{background:transparent;color:#E9EBEE;border:1px solid rgba(255,255,
 
 <div class="step">
   <div><span class="n">2</span><h2>Paste this one line</h2><span class="tag">one line</span></div>
-  <div class="code" id="code"><span class="s">eval</span>(<span class="s">await</span> <span class="s">new</span> <span class="f">Request</span>(<span class="u">"https://hazemsaleh98.github.io/router-monitor/net.js"</span>).<span class="f">loadString</span>())</div>
+  <div class="code" id="code"><span class="s">eval</span>(<span class="s">await</span> <span class="s">new</span> <span class="f">Request</span>(<span class="u">"https://hazemsaleh98.github.io/router-monitor/net.js?t="</span><span class="s">+</span><span class="f">Date</span>.<span class="f">now</span>()).<span class="f">loadString</span>())</div>
   <button onclick="copy('code','done1')">Copy the line</button>
   <div class="done" id="done1">Copied. Now go back to Scriptable and paste.</div>
   <p class="hint">The line runs off the right edge on a phone. That is on purpose: it stays one line, so nothing can wrap a newline into it. Scroll it sideways to read the rest.</p>
+  <p class="hint">The <b>?t=</b> plus <b>Date.now()</b> at the end stamps the address with the time of each run. That is what makes an update reach you straight away instead of sitting in a cache, so this is the last time you paste anything.</p>
 </div>
 
 <div class="step">
@@ -65,7 +66,7 @@ button.ghost{background:transparent;color:#E9EBEE;border:1px solid rgba(255,255,
   <div class="plain" id="url">https://hazemsaleh98.github.io/router-monitor/net.js</div>
   <button class="ghost" onclick="copy('url','done2')">Copy just the address</button>
   <div class="done" id="done2">Address copied. Paste it into the line below, in Scriptable.</div>
-  <p class="hint">In Scriptable the line is: <b>eval(await new Request("</b> then the address, then <b>").loadString())</b>. One line, no braces, no line breaks.</p>
+  <p class="hint">In Scriptable the line is: <b>eval(await new Request("</b> then the address, then <b>?t="+Date.now()).loadString())</b>. One line, no braces, no line breaks.</p>
 </div>
 
 <div class="step">
@@ -81,7 +82,7 @@ button.ghost{background:transparent;color:#E9EBEE;border:1px solid rgba(255,255,
 <div class="note">The password stays on this iPhone, in Scriptable's keychain. Nothing is sent anywhere except to 192.168.1.1 on your own network.</div>
 
 <script>
-var LOADER = 'eval(await new Request("https://hazemsaleh98.github.io/router-monitor/net.js").loadString())';
+var LOADER = 'eval(await new Request("https://hazemsaleh98.github.io/router-monitor/net.js?t="+Date.now()).loadString())';
 var URLONLY = 'https://hazemsaleh98.github.io/router-monitor/net.js';
 function put(text){
   if (navigator.clipboard && navigator.clipboard.writeText) {
