@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.5";
+const VERSION = "2026-12-08.6";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -50,10 +50,11 @@ const fmtGB = (bytes) => {
 };
 
 // ---- storage: the app's own sandbox, never iCloud -------------------------
-// FileManager.iCloud() raises "iCloud is not supported" on a phone that is not
-// signed into iCloud Drive, and its methods raise the same way. Everything the
-// app saves lives in the app sandbox instead, which always exists, and every
-// storage call is wrapped so a failure can never stop the screen from drawing.
+// The cloud file manager raises "iCloud is not supported" on a phone that is not
+// signed into iCloud Drive, and its methods raise the same way, so this script
+// never asks for it. Everything the app saves lives in the app's own sandbox,
+// which always exists, and every storage call is wrapped so that a failure can
+// never stop the screen from drawing.
 let storageOK = true;
 function store() {
   try { return FileManager.local(); } catch (e) { storageOK = false; return null; }
@@ -478,7 +479,7 @@ function render(state) {
         '<div class="st">Restart, block, rename: close this screen to act</div>' +
         '<div class="sd">A restart drops every device for about two minutes. Each action is confirmed first and written to the log.</div>' +
       '</div></div></div>' +
-    '<div class="foot"><span>' + (perDevice ? "SOURCE: ROUTER BYTE COUNTERS" : (wifi ? "SOURCE: ROUTER WIFI COUNTERS + DEVICE LIST" : "SOURCE: ROUTER DEVICE LIST")) + ' · ' + esc(state.age || "now") + '</span>' +
+    '<div class="foot"><span>' + esc(VERSION) + ' · ' + (perDevice ? "ROUTER BYTE COUNTERS" : (wifi ? "ROUTER WIFI COUNTERS + DEVICE LIST" : "ROUTER DEVICE LIST")) + ' · ' + esc(state.age || "now") + '</span>' +
       '<span>RUN ' + esc(state.runAt || "") + '</span></div>' +
     '<div class="scrim" id="scrim"></div>' + sheet +
   '</div><script>' + PAGE_JS + '</script></body></html>';
