@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Router Monitor: one paste</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-font-smoothing:antialiased}
+body{background:#08090A;color:#E9EBEE;font-family:-apple-system,"SF Pro Text",system-ui,sans-serif;
+ padding:28px 22px calc(40px + env(safe-area-inset-bottom));max-width:560px;margin:0 auto}
+.k{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#6C7280;
+ font-family:ui-monospace,"SF Mono",Menlo,monospace}
+h1{font-size:34px;font-weight:600;letter-spacing:-.035em;margin-top:10px;line-height:1.1}
+.sub{font-size:15px;color:#8A8F98;line-height:1.5;margin-top:10px}
+.step{margin-top:30px;padding-top:22px;border-top:1px solid rgba(255,255,255,.08)}
+.step .n{display:inline-flex;width:22px;height:22px;border-radius:50%;background:#1A1D22;
+ border:1px solid rgba(255,255,255,.12);align-items:center;justify-content:center;
+ font-size:12px;font-weight:600;color:#E9EBEE;margin-right:9px;vertical-align:2px}
+.step h2{font-size:17px;font-weight:600;letter-spacing:-.01em;display:inline}
+.step p{font-size:14px;color:#8A8F98;line-height:1.55;margin-top:9px}
+.code{margin-top:14px;background:#101318;border:1px solid rgba(255,255,255,.1);border-radius:14px;
+ padding:16px 16px 14px;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12.5px;
+ line-height:1.65;color:#D7E0EA;white-space:pre-wrap;word-break:break-all;user-select:all}
+.code .s{color:#7FB3FF}
+.code .f{color:#E9EBEE}
+button{width:100%;margin-top:12px;height:50px;border:0;border-radius:14px;background:#E9EBEE;
+ color:#08090A;font-size:16px;font-weight:600;font-family:inherit}
+button:active{background:#C9CDD3}
+.hint{font-size:12.5px;color:#5E646E;margin-top:9px;line-height:1.5}
+.done{background:#0F1A15;border:1px solid rgba(63,214,143,.3);color:#3FD68F;font-size:13px;
+ padding:11px 14px;border-radius:12px;margin-top:12px;display:none}
+.note{margin-top:34px;font-size:12.5px;color:#5E646E;line-height:1.6;border-top:1px solid rgba(255,255,255,.08);padding-top:18px}
+</style>
+</head>
+<body>
+<div class="k">Router Monitor</div>
+<h1>One paste, then it looks after itself.</h1>
+<p class="sub">Scriptable runs a script from this page. Paste it once; every update after that arrives on its own.</p>
+
+<div class="step">
+  <div><span class="n">1</span><h2>Open Scriptable and tap +</h2></div>
+  <p>The + is at the top right. A blank script opens.</p>
+</div>
+
+<div class="step">
+  <div><span class="n">2</span><h2>Paste these two lines</h2></div>
+  <div class="code" id="code"><span class="s">let</span> <span class="f">u</span> = <span class="s">"https://hazemsaleh98.github.io/router-monitor/net.js"</span>
+<span class="s">eval</span>(<span class="s">await</span> <span class="s">new</span> <span class="f">Request</span>(u).<span class="f">loadString</span>())</div>
+  <button onclick="copy()">Copy the two lines</button>
+  <div class="done" id="done">Copied. Now go back to Scriptable and paste.</div>
+  <p class="hint" id="hint">If nothing copies, long-press the code above, tap Select All, then Copy.</p>
+</div>
+
+<div class="step">
+  <div><span class="n">3</span><h2>Name it Router and run it</h2></div>
+  <p>Tap the title at the top left, type Router, then tap the play button. It asks for the router password once and shows your network.</p>
+</div>
+
+<div class="step">
+  <div><span class="n">4</span><h2>Put it on the home screen</h2></div>
+  <p>Open Shortcuts, tap +, add the Scriptable action <b>Run Script</b>, choose Router, then Share and Add to Home Screen. One tap from now on.</p>
+</div>
+
+<div class="note">The password stays on this iPhone, in Scriptable's keychain. Nothing is sent anywhere except to 192.168.1.1 on your own network.</div>
+
+<script>
+async function copy(){
+  const t = document.getElementById('code').innerText.trim();
+  try {
+    await navigator.clipboard.writeText(t);
+    document.getElementById('done').style.display = 'block';
+  } catch (e) {
+    const r = document.createRange(); r.selectNodeContents(document.getElementById('code'));
+    const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+    document.getElementById('hint').innerText = 'Selected. Long-press the code and tap Copy.';
+  }
+}
+</script>
+</body>
+</html>
