@@ -7,7 +7,7 @@
 // Nothing here estimates. If the box does not return a number, the app says so.
 // ===========================================================================
 
-const VERSION = "2026-12-08.1";
+const VERSION = "2026-12-08.2";
 const HOST = "https://192.168.1.1";
 const KEY_PW = "netmon.password";
 const KEY_STATE = "netmon.state";
@@ -219,6 +219,7 @@ function parseCounters(html, path) {
 
 // ---- history: deltas from cumulative counters -----------------------------
 function updateHistory(samples) {
+  let resetFlag = false;
   const h = readJSON(HISTORY_FILE, { last: {}, days: {} });
   const today = dayKey(now());
   const day = h.days[today] || (h.days[today] = {});
@@ -226,13 +227,14 @@ function updateHistory(samples) {
     const prev = h.last[s.mac];
     let add = 0;
     if (prev !== undefined && s.bytes >= prev) add = s.bytes - prev;
-    else if (prev !== undefined && s.bytes < prev) add = s.bytes; // counter reset (reboot)
+    else if (prev !== undefined && s.bytes < prev) { add = s.bytes; resetFlag = true; } // counter reset (reboot)
     day[s.mac] = (day[s.mac] || 0) + add;
     h.last[s.mac] = s.bytes;
   }
   const keys = Object.keys(h.days).sort();
   while (keys.length > 30) delete h.days[keys.shift()];
   writeJSON(HISTORY_FILE, h);
+  if (resetFlag) logEvent("reset", "Counter reset detected · the router restarted");
   return day;
 }
 
@@ -324,102 +326,257 @@ async function setBlocked(mac, blocked, token) {
   return { ok: !r.error && r.status < 400, status: r.status, error: r.error, mode: st.mode };
 }
 
-// ---- the interface: one function, data in, HTML out -----------------------
+// ---- events: what the app actually did and saw ------------------------------
+function logEvent(kind, text) {
+  const h = readJSON(HISTORY_FILE, { last: {}, days: {} });
+  const ev = h.events || (h.events = []);
+  const last = ev[0];
+  if (last && last.kind === kind && last.text === text && (Date.now() - Date.parse(last.t)) < 5 * 60000) return;
+  ev.unshift({ t: now().toISOString(), kind: kind, text: text });
+  h.events = ev.slice(0, 60);
+  writeJSON(HISTORY_FILE, h);
+}
+function recentEvents(n) {
+  const h = readJSON(HISTORY_FILE, {});
+  return (h.events || []).slice(0, n);
+}
+function aliasOf(mac) {
+  const h = readJSON(HISTORY_FILE, {});
+  return (h.aliases || {})[mac] || null;
+}
+function setAlias(mac, name) {
+  const h = readJSON(HISTORY_FILE, { last: {}, days: {} });
+  const a = h.aliases || (h.aliases = {});
+  a[mac] = name;
+  writeJSON(HISTORY_FILE, h);
+}
+
+// ---- the interface: one function, data in, HTML out ------------------------
 function render(state) {
-  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const max = Math.max.apply(null, state.devices.map((x) => x.gb || 0).concat([0.001]));
-  const rows = state.devices.map((d) => {
+  const esc = (v) => String(v === undefined || v === null ? "" : v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const list = state.devices || [];
+  const max = Math.max.apply(null, list.map((d) => d.gb || 0).concat([0.001]));
+  const blocked = list.filter((d) => d.blocked).length;
+
+  const rows = list.map((d, i) => {
     const has = d.gb !== null && d.gb !== undefined;
     const w = Math.round(((d.gb || 0) / max) * 100);
-    const chip = d.blocked ? '<span class="chip">Blocked</span>' : "";
-    return (
-      '<div class="row' + (d.blocked ? " blk" : "") + '">' +
-        '<div class="mid">' +
-          '<div class="nm">' + esc(d.name) + chip + '</div>' +
-          '<div class="mt">' + esc(d.ip || d.mac) + (d.online ? "" : " · offline") + '</div>' +
-          (has ? '<div class="bar"><i style="width:' + w + '%"></i></div>' : "") +
-        '</div>' +
-        (has
-          ? '<div class="val"><b>' + fmtGB((d.gb || 0) * 1073741824) + ' GB</b>' +
-            '<s>' + (d.down ? "↓" + d.down + " ↑" + d.up : "") + '</s></div>'
-          : '<div class="val"><b class="st' + (d.online ? "" : " off") + '">' + (d.online ? "Online" : "Offline") + '</b></div>') +
-      '</div>');
+    const tag = d.blocked ? '<span class="tag">BLOCKED</span>' : "";
+    return '<div class="tr' + (d.blocked ? " blk" : "") + '" data-i="' + i + '">' +
+      '<div class="ti">' + icon(d.kind) + '</div>' +
+      '<div class="tn"><div class="n">' + esc(d.name) + tag + '</div>' +
+        '<div class="m">' + esc(d.mac) + (d.online ? "" : " · offline") + '</div></div>' +
+      (has ? '<div class="meter"><i><b style="width:' + w + '%"></b></i></div>' : '<div class="meter"></div>') +
+      (has
+        ? '<div class="dn">' + one(d.gb) + '</div><div class="up">' + one(d.up || 0) + '</div>'
+        : '<div class="dn st' + (d.online ? "" : " off") + '">' + (d.online ? "UP" : "OFF") + '</div><div class="up"></div>') +
+      '<div class="act">' + CHEV + '</div></div>';
   }).join("");
-  const dn = state.downBytes || 0, up = state.upBytes || 0, all = dn + up || 1;
-  const legend = state.counters
-    ? '<span><b>' + fmtGB(dn) + '</b>Download</span><span><b>' + fmtGB(up) + '</b>Upload</span>' +
-      '<span><b>' + state.devices.length + '</b>Devices</span>'
-    : '<span><b>' + state.devices.length + '</b>Devices</span><span><b>' + state.devices.filter((d) => d.blocked).length + '</b>Blocked</span>';
+
+  const kpi = state.counters
+    ? '<div class="kpi">' +
+        '<div><div class="k">DOWN</div><div class="v">' + one(state.downGB) + '<small>GB</small></div></div>' +
+        '<div><div class="k">UP</div><div class="v">' + one(state.upGB) + '<small>GB</small></div></div>' +
+        '<div><div class="k">DEVICES</div><div class="v">' + list.length + '</div></div>' +
+        '<div><div class="k">BLOCKED</div><div class="v' + (blocked ? " warn" : "") + '">' + blocked + '</div></div>' +
+      '</div>'
+    : '<div class="kpi">' +
+        '<div><div class="k">DEVICES</div><div class="v">' + list.length + '</div></div>' +
+        '<div><div class="k">ONLINE</div><div class="v">' + list.filter((d) => d.online).length + '</div></div>' +
+        '<div><div class="k">BLOCKED</div><div class="v' + (blocked ? " warn" : "") + '">' + blocked + '</div></div>' +
+        '<div><div class="k">WIFI</div><div class="v">' + ((state.wlan || []).length ? (state.wlan || []).length : "&mdash;") + '</div></div>' +
+      '</div>';
+
+  const chart = (state.counters && state.series && state.series.length >= 3)
+    ? '<div class="chart"><div class="ch"><span>TODAY · SAMPLES</span><span>' + esc(state.seriesNote || "") + '</span></div>' + spark(state.series) + '</div>'
+    : '';
+
+  const honesty = state.counters ? "" :
+    '<div class="notice"><div class="t">Your router does not report usage per device</div>' +
+    '<div class="b">It reports which devices are connected and how much each Wi-Fi network has carried. ' +
+    'Everything here comes from the router. Nothing is estimated.</div></div>';
+
+  const evs = (state.events || []).slice(0, 4).map((e) =>
+    '<div class="lg"><span class="lt">' + clock(e.t) + '</span><span>' + esc(e.text) + '</span></div>').join("")
+    || '<div class="lg"><span class="lt">—</span><span>Nothing yet. The app records what it does and sees.</span></div>';
+
+  const sheet = list.map((d, i) =>
+    '<div class="sheet" id="sh' + i + '"><div class="grab"></div>' +
+    '<div class="shh"><div class="ti">' + icon(d.kind) + '</div><div>' +
+      '<div class="shn">' + esc(d.name) + (d.blocked ? ' <span class="tag">BLOCKED</span>' : '') + '</div>' +
+      '<div class="shm">' + esc(d.ip || "") + ' · ' + esc(d.mac) + '</div></div></div>' +
+    '<div class="shrow"><span>Today</span><b>' + (d.gb === null || d.gb === undefined ? "no counter" : one(d.gb) + " GB") + '</b></div>' +
+    '<div class="shrow"><span>State</span><b>' + (d.online ? "online" : "offline") + '</b></div>' +
+    '<div class="shrow"><span>Seen by the router as</span><b>' + esc(d.reported || d.name) + '</b></div>' +
+    '<div class="shnote">Rename and blocking run from the app menu, not from this page.</div>' +
+    '</div>').join("");
+
   return '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
   '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
   '<style>' + CSS + '</style></head><body><div class="app">' +
-    '<div class="hd"><h1>' + (state.counters ? "Today" : "Your network") + '</h1>' +
-      '<div class="pill"><span class="dot' + (state.ok ? "" : " off") + '"></span>' + (state.ok ? "Router connected" : "No connection") + '</div></div>' +
-    (state.counters
-      ? '<div class="hero"><div class="lab">' + esc(state.dayLabel) + '</div>' +
-        '<div class="num">' + fmtGB(state.totalBytes) + '<span>GB</span></div>' +
-        '<div class="split"><i class="d" style="flex:0 0 ' + Math.round(dn / all * 100) + '%"></i><i class="u"></i></div>' +
-        '<div class="legend">' + legend + '</div></div>'
-      : '<div class="notice"><div class="t">Your router does not report usage per device</div>' +
-        '<div class="b">It reports which devices are connected and how much each Wi-Fi network has carried. ' +
-        'Everything here comes from the router. Nothing is estimated.</div></div>') +
-    '<div class="sechd"><span class="t">Devices</span><span class="m">' + state.devices.length + ' connected</span></div>' +
-    '<div class="list' + (state.counters ? "" : " tight") + '">' + rows + '</div>' +
-    (state.counters ? "" : '<div class="foot-note">Per-device totals appear here only if the router returns byte counters when asked. Until it does, this is what it does return.</div>') +
-    '<div class="prov">' + (state.counters ? "Byte counters" : "Device list") + ' read from the router · ' + esc(state.age) + '</div>' +
-    '<div class="nav"><span class="on">Usage</span><span>Devices</span><span>Router</span></div>' +
-  '</div></body></html>';
+    '<div class="hd"><div class="l"><div class="ic">' + ROUTER + '</div><div>' +
+      '<h1>Home Gateway</h1><div class="s">' + esc(state.model || "DN8245V") + ' · ' + esc(state.hostLabel || "192.168.1.1") + '</div></div></div>' +
+      '<div class="r"><b>SESSION</b>' + (state.ok ? "LINK UP" : "NO LINK") + '</div></div>' +
+    kpi + honesty + chart +
+    '<div class="thead"><span style="width:15px"></span><span style="flex:1">DEVICE</span>' +
+      '<span style="width:33px"></span><span style="width:46px;text-align:right">' + (state.counters ? "DOWN" : "") + '</span>' +
+      '<span style="width:38px;text-align:right">' + (state.counters ? "UP" : "") + '</span><span style="width:15px"></span></div>' +
+    '<div class="tbody">' + rows + '</div>' +
+    '<div class="log"><div class="sl">EVENTS</div>' + evs + '</div>' +
+    '<div class="sys"><div class="sl">SYSTEM</div>' +
+      '<div class="sysr"><span class="si">' + WARN + '</span><span class="st">Restart router</span>' +
+      '<span class="sd">WHOLE NETWORK · ~2 MIN</span></div></div>' +
+    '<div class="foot"><span>' + (state.counters ? "SOURCE: ROUTER BYTE COUNTERS" : "SOURCE: ROUTER DEVICE LIST") + ' · ' + esc(state.age || "now") + '</span>' +
+      '<span>RUN ' + esc(state.runAt || "") + '</span></div>' +
+    '<div class="scrim" id="scrim"></div>' + sheet +
+  '</div><script>' + PAGE_JS + '</script></body></html>';
+}
+
+const PAGE_JS = "var s=document.getElementById('scrim');" +
+  "function close(){s.classList.remove('on');document.querySelectorAll('.sheet').forEach(function(e){e.classList.remove('on')})}" +
+  "document.querySelectorAll('.tr').forEach(function(r){r.addEventListener('click',function(){" +
+  "var sh=document.getElementById('sh'+r.getAttribute('data-i'));if(!sh)return;s.classList.add('on');sh.classList.add('on')})});" +
+  "s.addEventListener('click',close);";
+
+function spark(series) {
+  const w = 1095, h = 150, mx = Math.max.apply(null, series.concat([1]));
+  const pts = series.map((v, i) => (i * w / (series.length - 1)).toFixed(1) + "," + (h - (v / mx) * (h - 10) - 5).toFixed(1)).join(" ");
+  return '<svg viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" height="52">' +
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">' +
+    '<stop offset="0" stop-color="#3FD68F" stop-opacity=".26"/><stop offset="1" stop-color="#3FD68F" stop-opacity="0"/></linearGradient></defs>' +
+    '<polygon points="0,' + h + ' ' + pts + ' ' + w + ',' + h + '" fill="url(#g)"/>' +
+    '<polyline points="' + pts + '" fill="none" stroke="#3FD68F" stroke-width="2" stroke-linejoin="round"/></svg>';
+}
+
+const ICO = {
+  tv: '<rect x="2.5" y="4" width="19" height="13" rx="2.2"/><path d="M8.5 20.5h7M12 17v3.5"/>',
+  phone: '<rect x="6.5" y="2.2" width="11" height="19.6" rx="3"/><path d="M10.4 18.6h3.2"/>',
+  console: '<rect x="2.2" y="7.5" width="19.6" height="9.6" rx="4.8"/><path d="M7.2 10.9v2.6M5.9 12.2h2.6"/>',
+  laptop: '<rect x="4.5" y="4.6" width="15" height="10.4" rx="1.8"/><path d="M2.4 18.6h19.2"/>',
+  tablet: '<rect x="4.6" y="2.2" width="14.8" height="19.6" rx="2.6"/><path d="M10.4 18.7h3.2"/>',
+  speaker: '<rect x="6.4" y="2.2" width="11.2" height="19.6" rx="3"/><circle cx="12" cy="8.4" r="1.9"/><circle cx="12" cy="16.2" r="2.6"/>',
+  chip: '<rect x="7" y="7" width="10" height="10" rx="1.6"/><path d="M10 3.2v3.8M14 3.2v3.8M10 17v3.8M14 17v3.8M3.2 10h3.8M3.2 14h3.8M17 10h3.8M17 14h3.8"/>',
+  router: '<rect x="2.6" y="12.6" width="18.8" height="7.2" rx="2.2"/><path d="M6.4 16.2h.01M9.6 16.2h.01M7.2 9.6l-2-2.6M16.8 9.6l2-2.6M12 9.2V5.4"/>',
+  warn: '<path d="M12 3.4l9.2 16.2H2.8z"/><path d="M12 9.4v4.6M12 17.2h.01"/>',
+  chev: '<path d="M9.5 5.5L16 12l-6.5 6.5"/>'
+};
+function svg(d, sw) {
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + (sw || 1.6) +
+    '" stroke-linecap="round" stroke-linejoin="round">' + d + '</svg>';
+}
+function icon(kind) { return svg(ICO[kind] || ICO.chip); }
+const ROUTER = svg(ICO.router, 1.5);
+const WARN = svg(ICO.warn, 1.6);
+const CHEV = svg(ICO.chev, 1.8);
+
+function one(g) {
+  const n = Number(g || 0);
+  if (n >= 100) return n.toFixed(0);
+  if (n >= 1) return n.toFixed(1);
+  return n.toFixed(2);
+}
+function clock(iso) {
+  const d = new Date(iso);
+  return pad(d.getHours()) + ":" + pad(d.getMinutes());
 }
 
 const CSS = `
-*{margin:0;padding:0;box-sizing:border-box;-webkit-font-smoothing:antialiased}
-html,body{background:#08090A;color:#E9EBEE;font-family:-apple-system,"SF Pro Text",system-ui,sans-serif;height:100%}
-.app{min-height:100%;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 18px env(safe-area-inset-bottom)}
-.hd{display:flex;align-items:center;justify-content:space-between;padding:18px 0 0}
-.hd h1{font-size:18px;font-weight:600;letter-spacing:-.03em}
-.pill{display:flex;align-items:center;gap:5px;font-size:8.5px;color:#8A8F98;font-weight:500}
-.pill .dot{width:4.5px;height:4.5px;border-radius:50%;background:#3FD68F;box-shadow:0 0 0 2px rgba(63,214,143,.12)}
-.pill .dot.off{background:#F0A33E;box-shadow:0 0 0 2px rgba(240,163,62,.12)}
-.hero{padding-top:16px}
-.lab{font-size:8px;letter-spacing:.16em;text-transform:uppercase;color:#6C7280;font-family:ui-monospace,"SF Mono",Menlo,monospace}
-.num{font-size:64px;font-weight:600;letter-spacing:-.05em;line-height:.92;margin-top:7px;font-variant-numeric:tabular-nums;display:flex;align-items:baseline}
-.num span{font-size:20px;font-weight:500;color:#7B8290;margin-left:5px}
-.split{display:flex;height:3.5px;margin-top:14px;gap:2px}
-.split i{height:100%;border-radius:1px;display:block}
-.split .d{background:#E9EBEE;flex:0 0 86.7%}
-.split .u{background:#3D434C;flex:1}
-.legend{display:flex;gap:18px;margin-top:8px;font-size:8.5px;color:#8A8F98}
-.legend b{color:#E9EBEE;font-weight:600;margin-right:4px;font-variant-numeric:tabular-nums}
-.sechd{display:flex;justify-content:space-between;align-items:baseline;margin-top:18px;padding-bottom:6px;border-bottom:.5px solid rgba(255,255,255,.1)}
-.sechd .t{font-size:10.5px;font-weight:600}
-.sechd .m{font-size:7px;letter-spacing:.12em;text-transform:uppercase;color:#5E646E;font-family:ui-monospace,"SF Mono",Menlo,monospace}
-.list{flex:1;display:flex;flex-direction:column}
-.list.tight .row{flex:0 0 auto;padding:13px 0}
-.st{font-size:8px;letter-spacing:.1em;text-transform:uppercase;color:#3FD68F;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-weight:500}
-.st.off{color:#5E646E}
-.foot-note{font-size:8.5px;color:#6C7280;line-height:1.55;padding:14px 0 4px}
-.row{flex:1;min-height:0;display:flex;align-items:center;gap:10px;border-bottom:.5px solid rgba(255,255,255,.055)}
-.row:last-child{border-bottom:none}
-.row .mid{flex:1;min-width:0}
-.row .nm{font-size:11.5px;font-weight:550;letter-spacing:-.015em;display:flex;align-items:center;gap:6px}
-.row .mt{font-size:7px;color:#5E646E;font-family:ui-monospace,"SF Mono",Menlo,monospace;margin-top:3px}
-.row .bar{height:1.5px;background:rgba(255,255,255,.07);border-radius:1px;margin-top:5px}
-.row .bar i{display:block;height:100%;background:#4C8DFF;border-radius:1px}
-.row .val{text-align:right;flex:0 0 auto}
-.row .val b{font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
-.row .val s{display:block;font-size:6.5px;color:#5E646E;text-decoration:none;margin-top:3px;font-family:ui-monospace,"SF Mono",Menlo,monospace}
-.chip{font-size:6px;letter-spacing:.11em;text-transform:uppercase;color:#F0A33E;border:.5px solid rgba(240,163,62,.32);background:rgba(240,163,62,.08);padding:2.5px 4px;border-radius:2px}
-.row.blk .nm,.row.blk .val b{color:#7B8290}
-.row.blk .bar i{background:#3D434C}
-.notice{background:rgba(240,163,62,.07);border:.5px solid rgba(240,163,62,.24);border-radius:11px;padding:12px 11px;margin-top:16px}
-.notice .t{font-size:10.5px;font-weight:600;color:#F0A33E;line-height:1.35}
-.notice .b{font-size:8.5px;color:#9AA1AC;line-height:1.5;margin-top:5px}
-.prov{font-size:6.5px;color:#4E545E;padding:9px 0 2px;font-family:ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.02em}
-.nav{display:flex;justify-content:space-between;padding:8px 2px 14px;border-top:.5px solid rgba(255,255,255,.08);font-size:8px;font-weight:500;color:#5E646E}
-.nav .on{color:#E9EBEE}
+*{margin:0;padding:0;box-sizing:border-box;-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
+html,body{background:#0A0D12;color:#CFD8E3;font-family:-apple-system,"SF Pro Text",system-ui,sans-serif}
+.app{min-height:100vh;display:flex;flex-direction:column;padding:calc(env(safe-area-inset-top) + 6px) 14px calc(env(safe-area-inset-bottom) + 6px)}
+.hd{display:flex;align-items:flex-end;justify-content:space-between;padding:4px 2px 7px;border-bottom:.5px solid #1B2430}
+.hd .l{display:flex;align-items:center;gap:6px}
+.hd .ic{width:17px;height:17px;border-radius:4px;background:#111823;border:.5px solid #1B2430;display:flex;align-items:center;justify-content:center;color:#8FA3B8}
+.hd .ic svg{width:10px;height:10px}
+.hd h1{font-size:11px;font-weight:600;color:#EAF0F7;letter-spacing:-.01em}
+.hd .s{font-size:6.5px;color:#5C6B7D;margin-top:2px;font-family:ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.06em}
+.hd .r{text-align:right;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6px;letter-spacing:.1em;color:#3FD68F}
+.hd .r b{display:block;font-weight:500;color:#5C6B7D;margin-bottom:2px}
+.kpi{display:flex;padding:8px 0 7px;border-bottom:.5px solid #1B2430}
+.kpi>div{flex:1;padding-right:6px}
+.kpi .k{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5.5px;letter-spacing:.16em;color:#5C6B7D}
+.kpi .v{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:14px;font-weight:500;color:#EAF0F7;margin-top:3px;letter-spacing:-.02em}
+.kpi .v small{font-size:6.5px;color:#5C6B7D;margin-left:2px;letter-spacing:.04em}
+.kpi .v.warn{color:#F0A33E}
+.chart{padding:8px 0 6px;border-bottom:.5px solid #1B2430}
+.chart .ch{display:flex;justify-content:space-between;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5.5px;letter-spacing:.14em;color:#5C6B7D;margin-bottom:5px}
+.chart svg{display:block;width:100%}
+.thead{display:flex;align-items:center;gap:6px;padding:6px 2px 4px;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5.5px;letter-spacing:.14em;color:#4C5A6B}
+.tbody{display:flex;flex-direction:column}
+.tr{display:flex;align-items:center;gap:6px;padding:7px 0;border-bottom:.5px solid #141C26}
+.tr:last-child{border-bottom:none}
+.tr .ti{width:15px;height:15px;display:flex;align-items:center;justify-content:center;color:#7C8FA4;flex:0 0 auto}
+.tr .ti svg{width:9px;height:9px}
+.tr .tn{flex:1;min-width:0}
+.tr .n{font-size:10px;font-weight:550;color:#E3EAF2;letter-spacing:-.01em;display:flex;align-items:center;gap:4px}
+.tr .m{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6px;color:#4C5A6B;margin-top:2px;letter-spacing:.03em}
+.tr .meter{width:33px;flex:0 0 auto}
+.tr .meter i{display:block;height:1.8px;background:#1B2430;border-radius:1px;overflow:hidden}
+.tr .meter i b{display:block;height:100%;background:#3FD68F;border-radius:1px}
+.tr .dn{width:46px;flex:0 0 auto;text-align:right;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:9px;color:#EAF0F7;font-weight:500}
+.tr .up{width:38px;flex:0 0 auto;text-align:right;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:7.5px;color:#6B7A8C}
+.tr .dn.st{font-size:6px;letter-spacing:.1em;color:#3FD68F}
+.tr .dn.st.off{color:#5E646E}
+.tr .act{width:15px;flex:0 0 auto;color:#3C4756;display:flex;justify-content:flex-end}
+.tr .act svg{width:9px;height:9px}
+.tr.blk .n,.tr.blk .dn{color:#5C6B7D}
+.tr.blk .meter i b{background:#3A4553}
+.tag{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5px;letter-spacing:.12em;color:#F0A33E;border:.5px solid rgba(240,163,62,.3);padding:1.5px 3px;border-radius:2px}
+.notice{background:rgba(240,163,62,.07);border:.5px solid rgba(240,163,62,.24);border-radius:8px;padding:8px 8px;margin:8px 0 0}
+.notice .t{font-size:9px;font-weight:600;color:#F0A33E;line-height:1.3}
+.notice .b{font-size:7px;color:#9AA1AC;line-height:1.5;margin-top:3px}
+.log{border-top:.5px solid #1B2430;padding:6px 2px 2px;margin-top:10px}
+.log .sl,.sys .sl{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5.5px;letter-spacing:.16em;color:#4C5A6B;margin-bottom:4px}
+.lg{display:flex;gap:6px;font-size:7.5px;color:#8FA3B8;padding:2px 0;line-height:1.35}
+.lg .lt{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6px;color:#4C5A6B;width:26px;flex:0 0 auto;padding-top:1px}
+.sys{border-top:.5px solid #1B2430;padding:6px 2px 2px}
+.sysr{display:flex;align-items:center;gap:5px;padding:7px 7px;border:.5px solid rgba(255,107,107,.28);border-radius:5px;background:rgba(255,107,107,.05)}
+.sysr .si{width:11px;height:11px;color:#FF6B6B}
+.sysr .st{font-size:9px;font-weight:600;color:#FF6B6B}
+.sysr .sd{margin-left:auto;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6px;color:#6B7A8C;letter-spacing:.04em}
+.foot{display:flex;justify-content:space-between;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:5.5px;letter-spacing:.1em;color:#3C4756;padding:7px 2px 2px}
+.scrim{position:fixed;inset:0;background:rgba(4,6,9,.7);opacity:0;pointer-events:none;transition:opacity .18s;z-index:8}
+.scrim.on{opacity:1;pointer-events:auto}
+.sheet{position:fixed;left:0;right:0;bottom:0;background:#0F141B;border-top:.5px solid #22303F;border-radius:12px 12px 0 0;
+ padding:8px 14px calc(env(safe-area-inset-bottom) + 14px);transform:translateY(110%);transition:transform .22s ease;z-index:9}
+.sheet.on{transform:translateY(0)}
+.grab{width:28px;height:2.5px;border-radius:2px;background:rgba(255,255,255,.18);margin:0 auto 10px}
+.shh{display:flex;align-items:center;gap:8px}
+.shh .ti{width:22px;height:22px;border-radius:6px;background:#141C26;display:flex;align-items:center;justify-content:center;color:#8FA3B8}
+.shh .ti svg{width:12px;height:12px}
+.shn{font-size:12px;font-weight:600;color:#EAF0F7;display:flex;align-items:center;gap:5px}
+.shm{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:6.5px;color:#5C6B7D;margin-top:3px}
+.shrow{display:flex;justify-content:space-between;padding:8px 0;border-top:.5px solid #1B2430;font-size:8.5px;color:#8FA3B8}
+.shrow b{color:#EAF0F7;font-weight:600;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:8px}
+.shnote{font-size:7px;color:#5E646E;padding-top:8px;border-top:.5px solid #1B2430;line-height:1.4}
 `;
 
 // ---- main -----------------------------------------------------------------
+function guessKind(name) {
+  const n = String(name || "").toLowerCase();
+  if (/tv|television|samsung|bravia/.test(n)) return "tv";
+  if (/iphone|phone|redmi|galaxy|pixel/.test(n)) return "phone";
+  if (/playstation|ps5|xbox|console|switch/.test(n)) return "console";
+  if (/laptop|macbook|thinkpad|dell|lenovo/.test(n)) return "laptop";
+  if (/ipad|tablet|tab/.test(n)) return "tablet";
+  if (/speaker|alexa|echo|homepod|sonos/.test(n)) return "speaker";
+  return "chip";
+}
+
+async function blockedMacs() {
+  try {
+    const st = await filterState();
+    if (!st.ok || st.mode === "whitelist") return [];
+    const page = await findCgiPage(st.cgi);
+    const macs = [];
+    const re = /([0-9a-f]{2}[:-]){5}[0-9a-f]{2}/gi;
+    let m;
+    while ((m = re.exec(page.body || ""))) macs.push(m[0].toLowerCase());
+    return macs;
+  } catch (e) { return []; }
+}
+
 async function main() {
   let pw = Keychain.contains(KEY_PW) ? Keychain.get(KEY_PW) : null;
   if (!pw) {
@@ -443,37 +600,53 @@ async function main() {
     await e.presentAlert();
     return;
   }
+  logEvent("signin", "Signed in to the router");
+
   let pr = readJSON(PROBE_FILE, null);
   if (!pr) pr = await probe();
 
-  const devPage = pr.pages.find((p) => /deviceinfo|lanhost|hostinfo/.test(p.path) && p.length > 0);
+  const devPage = pr.pages.find((p) => /deviceinfo|lanhost|hostinfo|dhcp/.test(p.path) && p.length > 0);
   const wlanPage = pr.pages.find((p) => /wlaninfo|statistic/.test(p.path) && p.length > 0);
   const devHtml = devPage ? (await request(devPage.path)).body : "";
   const wlanHtml = wlanPage ? (await request(wlanPage.path)).body : "";
-  const devices = parseDevices(devHtml);
+  const found = parseDevices(devHtml);
   const wlan = parseWlan(wlanHtml);
+  const blockedList = await blockedMacs();
 
-  let counters = pr.counters;
-  let totalBytes = 0;
-  let samples = [];
-  if (counters) {
-    for (const hit of pr.byteHits.slice(0, 200)) {
-      // counters are only trusted when they are per device; summed here as a placeholder total
-    }
-    const h = updateHistory(samples);
+  const h = readJSON(HISTORY_FILE, {});
+  const seen = h.seen || {};
+  for (const d of found) {
+    const prev = seen[d.mac];
+    if (!prev) logEvent("join", (aliasOf(d.mac) || d.name) + " joined the network");
+    else if (prev.online && !d.online) logEvent("offline", (aliasOf(d.mac) || d.name) + " went offline");
+    else if (!prev.online && d.online) logEvent("online", (aliasOf(d.mac) || d.name) + " came back online");
   }
+  const nowSeen = {};
+  for (const d of found) nowSeen[d.mac] = { online: d.online, name: d.name };
+  h.seen = nowSeen;
+  writeJSON(HISTORY_FILE, h);
+
+  const devices = found.map((d) => ({
+    name: aliasOf(d.mac) || d.name,
+    reported: d.name,
+    ip: d.ip, mac: d.mac, online: d.online,
+    blocked: blockedList.indexOf(d.mac) >= 0,
+    kind: guessKind(d.name),
+    gb: null, up: null,
+  }));
 
   const state = {
     ok: true,
-    counters: counters,
-    devices: devices.map((d) => ({ name: d.name, ip: d.ip, mac: d.mac, online: d.online, blocked: false, gb: null, down: null, up: null })),
+    counters: !!pr.counters,
+    devices: devices,
     wlan: wlan,
-    totalBytes: totalBytes,
-    downBytes: 0,
-    upBytes: 0,
-    dayLabel: dayKey(now()),
+    downGB: 0, upGB: 0,
+    series: null,
+    events: recentEvents(4),
+    model: "DN8245V-56",
+    hostLabel: HOST.replace(/^https:\/\//, ""),
     age: "just now",
-    probe: { counters: pr.counters, pages: pr.pages.length, cgis: pr.cgis },
+    runAt: pad(now().getHours()) + ":" + pad(now().getMinutes()),
   };
   writeJSON(KEY_STATE, state);
 
